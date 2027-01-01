@@ -44,6 +44,8 @@ public final class TmsClient {
     private static final TmsClient INSTANCE = new TmsClient();
 
     private final MemoryCookieJar cookieJar = new MemoryCookieJar();
+    private String sessionUserId = "";
+    private UserProfile currentUserProfile;
     private final OkHttpClient httpClient = new OkHttpClient.Builder()
             .cookieJar(cookieJar)
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -67,6 +69,8 @@ public final class TmsClient {
     /** Used after the optional embedded-web login succeeds. */
     public void importCookieHeader(String cookieHeader) {
         cookieJar.cookies.clear();
+        sessionUserId = "";
+        currentUserProfile = null;
         if (cookieHeader == null || cookieHeader.trim().isEmpty()) {
             return;
         }
@@ -84,6 +88,16 @@ public final class TmsClient {
 
     public void clearSession() {
         cookieJar.cookies.clear();
+        sessionUserId = "";
+        currentUserProfile = null;
+    }
+
+    public synchronized String getSessionUserId() {
+        return sessionUserId;
+    }
+
+    public synchronized UserProfile getCachedUserProfile() {
+        return currentUserProfile;
     }
 
     public void login(String username, String password) throws IOException {
@@ -93,6 +107,8 @@ public final class TmsClient {
         }
 
         cookieJar.cookies.clear();
+        sessionUserId = "";
+        currentUserProfile = null;
         RequestBody form = new FormBody.Builder()
                 .add("opr", "1001")
                 .add("theme", "Workplace1H")
@@ -122,13 +138,14 @@ public final class TmsClient {
             }
         }
 
-        if (!verifySession()) {
-            clearSession();
-            throw new IOException("登录未成功，请检查账号、密码或账号状态");
-        }
+        refreshSessionUserId();
     }
 
-    private boolean verifySession() throws IOException {
+    /**
+     * Returns the user ID that TMS associates with the current authenticated
+     * session. The user management screen uses this same value as 用户ID.
+     */
+    public synchronized String refreshSessionUserId() throws IOException {
         Request request = new Request.Builder()
                 .url(BASE_URL + "basCommonAction.getSessionUserId.action")
                 .post(RequestBody.create(new byte[0], null))
@@ -137,9 +154,67 @@ public final class TmsClient {
             String body = response.body() == null ? "" : response.body().string().trim();
             if (!response.isSuccessful() || body.contains("<html") || body.contains("<script")
                     || body.contains("id=\"userId\"")) {
-                return false;
+                throw new OrderParser.SessionExpiredException();
             }
-            return !body.isEmpty() && body.length() < 200;
+            String normalized = body;
+            if (normalized.length() >= 2
+                    && normalized.startsWith("\"")
+                    && normalized.endsWith("\"")) {
+                normalized = normalized.substring(1, normalized.length() - 1);
+            }
+            normalized = normalized.trim();
+            if (normalized.isEmpty() || normalized.length() >= 200
+                    || "null".equalsIgnoreCase(normalized)) {
+                throw new OrderParser.SessionExpiredException();
+            }
+            sessionUserId = normalized;
+            return sessionUserId;
+        }
+    }
+
+    /**
+     * Reads 系统管理 → 用户管理 by matching the logged-in session's 用户ID
+     * (query field commonObject.UDF01).
+     */
+    public synchronized UserProfile queryCurrentUserProfile() throws IOException {
+        if (sessionUserId.isEmpty()) {
+            refreshSessionUserId();
+        }
+
+        FormBody fields = new FormBody.Builder()
+                .add("commonObject.UDF01", sessionUserId)
+                .add("commonObject.UDF02", "")
+                .add("commonObject.UDF03", "")
+                .add("commonObject.UDF04", "")
+                .add("commonObject.UDF08", "")
+                .add("commonObject.UDF06", "")
+                .add("commonObject.UDF06NAME", "")
+                .add("queryFunctionId", "NT_SYS102_Q")
+                .add("gridFunctionId", "NT_SYS102_L")
+                .add("pageFlag", "")
+                .add("orderByStr", " order by USERID")
+                .add("where_flag", "Y")
+                .add("button_keyId", "")
+                .add("groupByStr", "")
+                .add("_", "")
+                .build();
+        Request request = new Request.Builder()
+                .url(BASE_URL + "basCommonAction.jspTagQueryGridResultSet.action")
+                .post(fields)
+                .build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            String body = response.body() == null ? "" : response.body().string();
+            if (!response.isSuccessful()) {
+                throw new IOException("用户资料查询失败（HTTP " + response.code() + "）");
+            }
+            List<UserProfile> profiles = UserProfileParser.parse(body);
+            for (UserProfile profile : profiles) {
+                if (sessionUserId.equals(profile.userId)) {
+                    currentUserProfile = profile;
+                    return profile;
+                }
+            }
+            throw new IOException("用户管理中未找到当前登录用户：" + sessionUserId);
         }
     }
 
@@ -149,13 +224,15 @@ public final class TmsClient {
             throw new IOException("请扫描或输入货主原单号");
         }
 
-        // The browser calls this before each grid request to refresh its user context.
-        Request sessionRequest = new Request.Builder()
-                .url(BASE_URL + "basCommonAction.getSessionUserId.action")
-                .post(RequestBody.create(new byte[0], null))
-                .build();
-        try (Response ignored = httpClient.newCall(sessionRequest).execute()) {
-            // The actual query below determines whether the session is valid.
+        refreshSessionUserId();
+        if (currentUserProfile == null) {
+            try {
+                queryCurrentUserProfile();
+            } catch (OrderParser.SessionExpiredException exception) {
+                throw exception;
+            } catch (IOException ignored) {
+                // A user without user-management access can still use receipt queries.
+            }
         }
 
         LocalDate today = LocalDate.now(BUSINESS_ZONE);
@@ -178,7 +255,7 @@ public final class TmsClient {
                 .add("commonObject.UDF100", "")
                 .add("commonObject.UDF102", "")
                 .add("commonObject.UDF110", "")
-                .add("commonObject.UDF201", DEFAULT_ORG_CODE)
+                .add("commonObject.UDF201", organizationCode())
                 .add("commonObject.UDF202", "")
                 .add("commonObject.UDF53", "")
                 .add("commonObject.UDF02", "")
@@ -210,6 +287,14 @@ public final class TmsClient {
             }
             return OrderParser.parse(body);
         }
+    }
+
+    private String organizationCode() {
+        UserProfile profile = currentUserProfile;
+        if (profile != null && !profile.permissionOrganizationCode.isEmpty()) {
+            return profile.permissionOrganizationCode;
+        }
+        return DEFAULT_ORG_CODE;
     }
 
     public boolean uploadReceipt(
