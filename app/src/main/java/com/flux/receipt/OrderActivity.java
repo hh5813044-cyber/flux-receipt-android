@@ -18,6 +18,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -62,6 +63,16 @@ public final class OrderActivity extends AppCompatActivity {
     private TextView chosenFileText;
     private MaterialButton uploadButton;
     private Spinner typeSpinner;
+    private ScrollView uploadScrollView;
+    private ScrollView settingsScrollView;
+    private TextView uploadTabView;
+    private TextView settingsTabView;
+    private TextView settingsUserIdValue;
+    private TextView settingsUserNameValue;
+    private TextView settingsLogisticsValue;
+    private TextView settingsStatusText;
+    private MaterialButton refreshProfileButton;
+    private boolean profileLoading;
 
     private Order selectedOrder;
     private Uri selectedImageUri;
@@ -107,6 +118,7 @@ public final class OrderActivity extends AppCompatActivity {
             return;
         }
         setContentView(buildContent());
+        loadCurrentUserProfile(false);
     }
 
     private View buildContent() {
@@ -138,15 +150,22 @@ public final class OrderActivity extends AppCompatActivity {
         logout.setOnClickListener(view -> logout());
         header.addView(logout);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        root.addView(buildTabBar(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout tabContainer = new FrameLayout(this);
+        root.addView(tabContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        uploadScrollView = new ScrollView(this);
+        uploadScrollView.setFillViewport(true);
+        tabContainer.addView(uploadScrollView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(15), dp(15), dp(15), dp(30));
-        scroll.addView(content, new ScrollView.LayoutParams(
+        uploadScrollView.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         MaterialCardView queryCard = card();
@@ -211,7 +230,232 @@ public final class OrderActivity extends AppCompatActivity {
         uploadPanel.setVisibility(View.GONE);
         content.addView(uploadPanel, topParams(14));
 
+        settingsScrollView = buildSettingsView();
+        settingsScrollView.setVisibility(View.GONE);
+        tabContainer.addView(settingsScrollView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         return root;
+    }
+
+    private LinearLayout buildTabBar() {
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setBackgroundColor(Color.WHITE);
+        tabBar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        tabBar.setElevation(dp(2));
+
+        uploadTabView = tabLabel("回单上传");
+        uploadTabView.setOnClickListener(view -> selectTab(0));
+        tabBar.addView(uploadTabView, tabParams(4, 4));
+
+        settingsTabView = tabLabel("设置");
+        settingsTabView.setOnClickListener(view -> selectTab(1));
+        tabBar.addView(settingsTabView, tabParams(4, 0));
+        styleTab(uploadTabView, true);
+        styleTab(settingsTabView, false);
+        return tabBar;
+    }
+
+    private TextView tabLabel(String label) {
+        TextView tab = text(label, Color.rgb(96, 112, 128), 16, false);
+        tab.setGravity(Gravity.CENTER);
+        tab.setPadding(dp(10), dp(13), dp(10), dp(13));
+        return tab;
+    }
+
+    private LinearLayout.LayoutParams tabParams(int leftDp, int rightDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        params.leftMargin = dp(leftDp);
+        params.rightMargin = dp(rightDp);
+        return params;
+    }
+
+    private void selectTab(int index) {
+        boolean settingsSelected = index == 1;
+        uploadScrollView.setVisibility(settingsSelected ? View.GONE : View.VISIBLE);
+        settingsScrollView.setVisibility(settingsSelected ? View.VISIBLE : View.GONE);
+        styleTab(uploadTabView, !settingsSelected);
+        styleTab(settingsTabView, settingsSelected);
+        if (settingsSelected) {
+            UserProfile cached = client.getCachedUserProfile();
+            if (cached != null && !profileLoading) {
+                renderUserProfile(cached);
+            } else {
+                loadCurrentUserProfile(false);
+            }
+        }
+    }
+
+    private void styleTab(TextView tab, boolean selected) {
+        tab.setTextColor(selected ? Color.rgb(7, 84, 139) : Color.rgb(96, 112, 128));
+        tab.setTypeface(Typeface.DEFAULT, selected ? Typeface.BOLD : Typeface.NORMAL);
+        tab.setBackground(selected ? rounded(Color.rgb(232, 243, 251), 13) : null);
+    }
+
+    private ScrollView buildSettingsView() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.rgb(243, 246, 250));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(15), dp(15), dp(15), dp(30));
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        MaterialCardView accountCard = card();
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(18), dp(18), dp(18), dp(20));
+        accountCard.addView(body);
+
+        TextView title = text("我的账号", Color.rgb(23, 33, 43), 20, true);
+        body.addView(title);
+        TextView explanation = text(
+                "通过当前登录用户ID，从 TMS“系统管理 → 用户管理”读取资料",
+                Color.rgb(96, 112, 128),
+                13,
+                false
+        );
+        explanation.setLineSpacing(dp(2), 1f);
+        body.addView(explanation, topParams(6));
+
+        body.addView(profileLabel("用户名"), topParams(20));
+        settingsUserNameValue = text("读取中…", Color.rgb(23, 33, 43), 25, true);
+        body.addView(settingsUserNameValue, topParams(3));
+
+        body.addView(profileLabel("物流机构"), topParams(18));
+        settingsLogisticsValue = text("读取中…", Color.rgb(7, 84, 139), 21, true);
+        body.addView(settingsLogisticsValue, topParams(3));
+
+        body.addView(profileLabel("用户ID"), topParams(18));
+        settingsUserIdValue = text("读取中…", Color.rgb(23, 33, 43), 17, true);
+        body.addView(settingsUserIdValue, topParams(3));
+
+        settingsStatusText = text("正在读取账号资料…", Color.rgb(11, 103, 178), 13, false);
+        settingsStatusText.setPadding(dp(12), dp(10), dp(12), dp(10));
+        settingsStatusText.setBackground(rounded(Color.rgb(232, 243, 251), 11));
+        body.addView(settingsStatusText, topParams(18));
+
+        refreshProfileButton = button(
+                "刷新账号资料",
+                Color.rgb(232, 243, 251),
+                Color.rgb(11, 103, 178)
+        );
+        refreshProfileButton.setOnClickListener(view -> loadCurrentUserProfile(true));
+        body.addView(refreshProfileButton,
+                topParams(14, ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+
+        content.addView(accountCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        MaterialCardView connectionCard = card();
+        LinearLayout connectionBody = new LinearLayout(this);
+        connectionBody.setOrientation(LinearLayout.VERTICAL);
+        connectionBody.setPadding(dp(18), dp(17), dp(18), dp(17));
+        connectionCard.addView(connectionBody);
+        connectionBody.addView(text("当前连接", Color.rgb(23, 33, 43), 18, true));
+        connectionBody.addView(profileLabel("TMS 服务地址"), topParams(14));
+        connectionBody.addView(text(
+                TmsClient.BASE_URL,
+                Color.rgb(72, 89, 105),
+                14,
+                false
+        ), topParams(4));
+        TextView logoutHint = text(
+                "需要切换账号时，请点击右上角“退出”，再使用其他账号登录。",
+                Color.rgb(96, 112, 128),
+                13,
+                false
+        );
+        logoutHint.setLineSpacing(dp(2), 1f);
+        connectionBody.addView(logoutHint, topParams(16));
+        content.addView(connectionCard, topParams(14));
+
+        return scroll;
+    }
+
+    private TextView profileLabel(String label) {
+        return text(label, Color.rgb(96, 112, 128), 13, false);
+    }
+
+    private void loadCurrentUserProfile(boolean force) {
+        if (profileLoading) {
+            return;
+        }
+        UserProfile cached = client.getCachedUserProfile();
+        if (!force && cached != null) {
+            renderUserProfile(cached);
+            return;
+        }
+
+        profileLoading = true;
+        if (settingsStatusText != null) {
+            settingsStatusText.setText("正在从用户管理读取账号资料…");
+            settingsStatusText.setTextColor(Color.rgb(11, 103, 178));
+            settingsStatusText.setBackground(rounded(Color.rgb(232, 243, 251), 11));
+        }
+        if (refreshProfileButton != null) {
+            refreshProfileButton.setEnabled(false);
+            refreshProfileButton.setText("正在读取…");
+        }
+
+        executor.execute(() -> {
+            try {
+                UserProfile profile = client.queryCurrentUserProfile();
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    profileLoading = false;
+                    if (refreshProfileButton != null) {
+                        refreshProfileButton.setEnabled(true);
+                        refreshProfileButton.setText("刷新账号资料");
+                    }
+                    renderUserProfile(profile);
+                });
+            } catch (Exception exception) {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    profileLoading = false;
+                    if (refreshProfileButton != null) {
+                        refreshProfileButton.setEnabled(true);
+                        refreshProfileButton.setText("重新读取");
+                    }
+                    if (exception instanceof OrderParser.SessionExpiredException) {
+                        sessionExpired();
+                        return;
+                    }
+                    String message = exception.getMessage() == null
+                            ? "账号资料读取失败" : exception.getMessage();
+                    if (settingsStatusText != null) {
+                        settingsStatusText.setText(message);
+                        settingsStatusText.setTextColor(Color.rgb(199, 53, 53));
+                        settingsStatusText.setBackground(rounded(Color.rgb(253, 235, 235), 11));
+                    }
+                    if (settingsUserIdValue != null) {
+                        settingsUserIdValue.setText("读取失败");
+                        settingsUserNameValue.setText("读取失败");
+                        settingsLogisticsValue.setText("读取失败");
+                    }
+                });
+            }
+        });
+    }
+
+    private void renderUserProfile(UserProfile profile) {
+        if (settingsUserIdValue == null) {
+            return;
+        }
+        settingsUserIdValue.setText(profile.userId);
+        settingsUserNameValue.setText(profile.displayUserName());
+        settingsLogisticsValue.setText(profile.displayLogisticsOrganization());
+        settingsStatusText.setText("已与 TMS 用户管理同步");
+        settingsStatusText.setTextColor(Color.rgb(15, 125, 92));
+        settingsStatusText.setBackground(rounded(Color.rgb(232, 248, 240), 11));
     }
 
     private void queryOrders(String rawValue) {
